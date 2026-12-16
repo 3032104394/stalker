@@ -50,8 +50,31 @@ jobs:
 
           shutil.copytree(
               src_dir, web_dir,
-              ignore=shutil.ignore_patterns('.git', '.github', 'scripts', 'node_modules', 'android', 'www_offline')
+              ignore=shutil.ignore_patterns('.git', '.github', 'scripts', 'node_modules', 'android', 'www_offline', '*.py', '*.md')
           )
+
+          # Helper: copy directory while skipping only high zoom folders (tiles/6, tiles/7, tiles/8) and huge raw files
+          def copy_tiles_clean(src, dst):
+              for root, dirs, files in os.walk(src):
+                  rel = os.path.relpath(root, src)
+                  parts = rel.replace("\\", "/").split("/")
+                  if ".git" in parts:
+                      dirs[:] = []
+                      continue
+                  # Skip zoom levels >= 6 when inside a tiles/ directory
+                  if os.path.basename(root).lower() == "tiles":
+                      dirs[:] = [d for d in dirs if d not in ("6", "7", "8", "9")]
+                  else:
+                      dirs[:] = [d for d in dirs if d != ".git"]
+                  out_dir = dst if rel == "." else os.path.join(dst, rel)
+                  os.makedirs(out_dir, exist_ok=True)
+                  for f in files:
+                      if f.endswith(('.py', '.md', '.zip', '.7z', '.psd')):
+                          continue
+                      sp = os.path.join(root, f)
+                      if os.path.getsize(sp) > 10 * 1024 * 1024:
+                          continue
+                      shutil.copy2(sp, os.path.join(out_dir, f))
 
           # 1. Detect and clone referenced joric.github.io repos
           joric_repos = set()
@@ -82,16 +105,16 @@ jobs:
                           s = os.path.join(tmp_dir, item)
                           d = os.path.join(dst, item)
                           if os.path.isdir(s):
-                              shutil.copytree(s, d, ignore=shutil.ignore_patterns('.git', '6', '7', '8'), dirs_exist_ok=True)
+                              copy_tiles_clean(s, d)
                           else:
                               shutil.copy2(s, d)
                   else:
-                      shutil.copytree(tmp_dir, dst, ignore=shutil.ignore_patterns('.git', '6', '7', '8'), dirs_exist_ok=True)
+                      copy_tiles_clean(tmp_dir, dst)
               else:
-                  shutil.copytree(tmp_dir, dst, ignore=shutil.ignore_patterns('.git', '6', '7', '8'), dirs_exist_ok=True)
+                  copy_tiles_clean(tmp_dir, dst)
               shutil.rmtree(tmp_dir, ignore_errors=True)
 
-          # Compress tile images to shrink APK size
+          # Compress tile images
           imgs = []
           for root, _, files in os.walk(offline_dir):
               for fname in files:
@@ -130,7 +153,7 @@ jobs:
                           if new_text != text:
                               open(fpath, 'w', encoding='utf-8').write(new_text)
 
-          # 2. Download external CDN libs & cap maxNativeZoom to 5 so zooming never shows blanks
+          # 2. Download external CDN libs & cap maxNativeZoom to 5
           vendor_dir = os.path.join(web_dir, "vendor")
           os.makedirs(vendor_dir, exist_ok=True)
           index_path = os.path.join(web_dir, "index.html")
@@ -155,6 +178,7 @@ jobs:
                       print(f"Skip CDN {url}: {e}")
               open(index_path, 'w', encoding='utf-8').write(html)
           EOF
+          echo "Total files:" && find www_offline -type f | wc -l
           du -sh www_offline
 
       - name: Initialize Capacitor Android project
@@ -174,7 +198,7 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Build APK
+      - name: Build, align, sign and verify Release APK
         run: |
           echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g" >> android/gradle.properties
           python3 - << 'EOF'
@@ -186,13 +210,21 @@ jobs:
           EOF
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleRelease
+          cd ..
 
-      - name: Publish direct APK to Releases
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          "$BUILD_TOOLS/zipalign" -v -p 4 android/app/build/outputs/apk/release/app-release-unsigned.apk aligned.apk
+          keytool -genkeypair -v -keystore release.keystore -storepass stalker123 -keypass stalker123 -alias stalker -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=StalkerMap, OU=Zone, O=Stalker, L=Odesa, ST=UA, C=UA"
+          "$BUILD_TOOLS/apksigner" sign --ks release.keystore --ks-pass pass:stalker123 --ks-key-alias stalker --key-pass pass:stalker123 --out joric-stalker2-offline.apk aligned.apk
+          "$BUILD_TOOLS/apksigner" verify --verbose joric-stalker2-offline.apk
+          ls -lh joric-stalker2-offline.apk
+
+      - name: Publish signed Release APK to Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp android/app/build/outputs/apk/debug/app-debug.apk joric-stalker2-offline.apk
           gh release delete v1 --cleanup-tag --yes || true
-          gh release create v1 joric-stalker2-offline.apk --target main --title "Joric Stalker 2 Offline Map" --notes "Lightweight offline APK"
+          gh release create v1 joric-stalker2-offline.apk --target main --title "Joric Stalker 2 Offline Map" --notes "Signed Release offline APK"
+
           
