@@ -27,12 +27,14 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Prepare static site and bundle offline assets
+      - name: Prepare static site and bundle lightweight offline assets
         run: |
+          pip install --break-system-packages pillow
           python3 - << 'EOF'
           import os, re, subprocess, shutil, urllib.request, hashlib
+          from concurrent.futures import ThreadPoolExecutor
+          from PIL import Image
 
-          # Locate index.html (root or docs/)
           src_dir = "."
           if not os.path.exists("index.html"):
               for root, _, files in os.walk("."):
@@ -51,7 +53,7 @@ jobs:
               ignore=shutil.ignore_patterns('.git', '.github', 'scripts', 'node_modules', 'android', 'www_offline')
           )
 
-          # 1. Detect and clone referenced joric.github.io repos (tilesets, maps, extras)
+          # 1. Detect and clone referenced joric.github.io repos
           joric_repos = set()
           for root, _, files in os.walk(web_dir):
               for fname in files:
@@ -68,18 +70,48 @@ jobs:
           for repo in joric_repos:
               repo_url = f"https://github.com/joric/{repo}.git"
               tmp_dir = f"/tmp/joric_{repo}"
-              print(f"Cloning {repo_url}...")
               res = subprocess.run(["git", "clone", "--depth", "1", repo_url, tmp_dir])
               if res.returncode != 0:
-                  print(f"Warning: failed to clone {repo_url}")
                   continue
               dst = os.path.join(offline_dir, repo)
-              shutil.copytree(
-                  tmp_dir, dst,
-                  ignore=shutil.ignore_patterns('.git', '7', '8'),
-                  dirs_exist_ok=True
-              )
+              if "extras" in repo.lower():
+                  dlc_items = [x for x in os.listdir(tmp_dir) if "dlc" in x.lower()]
+                  if dlc_items:
+                      os.makedirs(dst, exist_ok=True)
+                      for item in dlc_items:
+                          s = os.path.join(tmp_dir, item)
+                          d = os.path.join(dst, item)
+                          if os.path.isdir(s):
+                              shutil.copytree(s, d, ignore=shutil.ignore_patterns('.git', '6', '7', '8'), dirs_exist_ok=True)
+                          else:
+                              shutil.copy2(s, d)
+                  else:
+                      shutil.copytree(tmp_dir, dst, ignore=shutil.ignore_patterns('.git', '6', '7', '8'), dirs_exist_ok=True)
+              else:
+                  shutil.copytree(tmp_dir, dst, ignore=shutil.ignore_patterns('.git', '6', '7', '8'), dirs_exist_ok=True)
               shutil.rmtree(tmp_dir, ignore_errors=True)
+
+          # Compress tile images to shrink APK size
+          imgs = []
+          for root, _, files in os.walk(offline_dir):
+              for fname in files:
+                  if fname.lower().endswith(('.jpg', '.jpeg', '.webp')):
+                      imgs.append(os.path.join(root, fname))
+
+          def compress_img(path):
+              try:
+                  ext = os.path.splitext(path)[1].lower()
+                  with Image.open(path) as img:
+                      if ext == '.webp':
+                          img.save(path, "WEBP", quality=55, method=4)
+                      else:
+                          img.convert("RGB").save(path, "JPEG", quality=55, optimize=True)
+              except Exception:
+                  pass
+
+          print(f"Compressing {len(imgs)} tiles...")
+          with ThreadPoolExecutor(max_workers=4) as ex:
+              list(ex.map(compress_img, imgs))
 
           # Rewrite joric.github.io URLs to local paths
           if joric_repos:
@@ -98,7 +130,7 @@ jobs:
                           if new_text != text:
                               open(fpath, 'w', encoding='utf-8').write(new_text)
 
-          # 2. Download external CDN scripts & stylesheets from index.html for 100% offline use
+          # 2. Download external CDN libs & cap maxNativeZoom to 5 so zooming never shows blanks
           vendor_dir = os.path.join(web_dir, "vendor")
           os.makedirs(vendor_dir, exist_ok=True)
           index_path = os.path.join(web_dir, "index.html")
@@ -115,9 +147,10 @@ jobs:
                       req = urllib.request.Request(url, headers=headers)
                       with urllib.request.urlopen(req, timeout=20) as r:
                           data = r.read()
+                      if 'leaflet' in url.lower() and ext == '.js':
+                          data += b"\n;(function(){if(window.L&&L.TileLayer){var o=L.TileLayer.prototype.initialize;L.TileLayer.prototype.initialize=function(u,p){p=Object.assign({},p);if(!p.maxNativeZoom||p.maxNativeZoom>5)p.maxNativeZoom=5;return o.call(this,u,p);};}})();\n"
                       open(local_path, 'wb').write(data)
                       html = html.replace(url, f"/vendor/{local_name}")
-                      print(f"Cached CDN: {url} -> /vendor/{local_name}")
                   except Exception as e:
                       print(f"Skip CDN {url}: {e}")
               open(index_path, 'w', encoding='utf-8').write(html)
@@ -161,5 +194,5 @@ jobs:
         run: |
           cp android/app/build/outputs/apk/debug/app-debug.apk joric-stalker2-offline.apk
           gh release delete v1 --cleanup-tag --yes || true
-          gh release create v1 joric-stalker2-offline.apk --target main --title "Joric Stalker 2 Offline Map" --notes "Direct offline APK with doors, keys and DLC"
+          gh release create v1 joric-stalker2-offline.apk --target main --title "Joric Stalker 2 Offline Map" --notes "Lightweight offline APK"
           
